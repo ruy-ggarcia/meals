@@ -301,7 +301,7 @@ describe("server/assistant/providers/openai.js", () => {
     assert.equal(error.message, "The model declined to answer.");
   });
 
-  test("rejects with other when the output limit cuts the answer", async (t) => {
+  test("rejects with output_limit and the usage when the output limit cuts", async (t) => {
     const { provider } = await useStub(t, {
       body: {
         ...ANSWER,
@@ -309,9 +309,34 @@ describe("server/assistant/providers/openai.js", () => {
         incomplete_details: { reason: "max_output_tokens" },
       },
     });
+    const error = await rejectsWithKind(
+      provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS }),
+      "output_limit",
+    );
+    assert.deepEqual(error.usage, { inputTokens: 120, outputTokens: 30 });
+  });
+
+  test("rejects with other when the answer is incomplete for another reason", async (t) => {
+    const { provider } = await useStub(t, {
+      body: {
+        ...ANSWER,
+        status: "incomplete",
+        incomplete_details: { reason: "content_filter" },
+      },
+    });
     await rejectsWithKind(
       provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS }),
       "other",
+    );
+  });
+
+  test("waits 270000 ms for an answer by default", async (t) => {
+    const { provider } = await useStub(t);
+    const timeout = t.mock.method(AbortSignal, "timeout");
+    await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
+    assert.deepEqual(
+      timeout.mock.calls.map((call) => call.arguments[0]),
+      [270000],
     );
   });
 

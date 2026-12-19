@@ -33,7 +33,8 @@ const NOT_CHAT = /audio|realtime|tts|transcribe|image|embedding|search|moderatio
  * @param {string} options.model
  * @param {string} [options.baseUrl]
  * @param {typeof globalThis.fetch} [options.fetch]
- * @param {number} [options.timeoutMs]
+ * @param {number} [options.timeoutMs] The limit of each call. It stays under
+ *   the 300 seconds that fetch waits for the headers of an answer.
  * @returns {Provider}
  */
 export function createOpenAIProvider({
@@ -41,7 +42,7 @@ export function createOpenAIProvider({
   model,
   baseUrl = "https://api.openai.com",
   fetch = globalThis.fetch,
-  timeoutMs = 120000,
+  timeoutMs = 270000,
 }) {
   return {
     name: "openai",
@@ -168,6 +169,11 @@ function toApiAttachment({ name, mediaType, data }) {
  * @returns {Answer}
  */
 function fromApiAnswer(answer) {
+  if (answer.status === "incomplete" && answer.incomplete_details?.reason === "max_output_tokens") {
+    throw new ProviderError("output_limit", "The answer reached the output limit", {
+      usage: usageOf(answer),
+    });
+  }
   if (answer.status !== "completed") {
     const reason = answer.incomplete_details?.reason ?? answer.error?.code ?? answer.status;
     throw new ProviderError("other", `The answer is ${answer.status}: ${reason}`);
@@ -186,13 +192,14 @@ function fromApiAnswer(answer) {
   const toolCalls = output
     .filter((item) => item.type === "function_call")
     .map((item) => ({ id: item.call_id, name: item.name, input: parseArguments(item.arguments) }));
+  return { text, toolCalls, usage: usageOf(answer) };
+}
+
+/** The tokens of `answer`. */
+function usageOf(answer) {
   return {
-    text,
-    toolCalls,
-    usage: {
-      inputTokens: answer.usage?.input_tokens ?? 0,
-      outputTokens: answer.usage?.output_tokens ?? 0,
-    },
+    inputTokens: answer.usage?.input_tokens ?? 0,
+    outputTokens: answer.usage?.output_tokens ?? 0,
   };
 }
 
