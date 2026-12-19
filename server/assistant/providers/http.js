@@ -74,17 +74,15 @@ export function postJson({ fetch, url, headers, body, signal, timeoutMs, apiKey,
  * @param {typeof globalThis.fetch} options.fetch
  * @param {string} options.url
  * @param {Record<string, string>} options.headers
- * @param {AbortSignal} [options.signal]
  * @param {number} options.timeoutMs
  * @param {string} options.apiKey
  * @returns {Promise<any>}
  */
-export function getJson({ fetch, url, headers, signal, timeoutMs, apiKey }) {
+export function getJson({ fetch, url, headers, timeoutMs, apiKey }) {
   return requestJson({
     fetch,
     url,
     init: { method: "GET", headers },
-    signal,
     timeoutMs,
     apiKey,
     isTooLong: () => false,

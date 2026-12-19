@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
   createAnthropicProvider,
+  EFFORT,
   listAnthropicModels,
 } from "../server/assistant/providers/anthropic.js";
 import { ProviderError } from "../server/assistant/providers/errors.js";
@@ -35,22 +36,77 @@ const ANSWER = {
   usage: { input_tokens: 120, output_tokens: 30 },
 };
 
+/** The model as `GET /v1/models/claude-test` returns it. */
+const MODEL_INFO = {
+  type: "model",
+  id: MODEL,
+  display_name: "Claude Test",
+  created_at: "2026-11-01T00:00:00Z",
+  max_input_tokens: 1000000,
+  max_tokens: 128000,
+  capabilities: {
+    effort: {
+      supported: true,
+      low: { supported: true },
+      medium: { supported: true },
+      high: { supported: true },
+      max: { supported: true },
+      xhigh: { supported: true },
+    },
+  },
+};
+
+/** MODEL_INFO with `effort` as its effort capability. */
+function withEffort(effort) {
+  return { ...MODEL_INFO, capabilities: { effort } };
+}
+
 /** An error answer of the Messages API. */
 function apiError(type, message) {
   return { type: "error", error: { type, message }, request_id: "req_1" };
 }
 
+/** @typedef {import("./assistant-helpers.js").StubAnswer} StubAnswer */
+/** @typedef {import("./assistant-helpers.js").StubRequest} StubRequest */
+
 /**
- * Starts a stub of the Messages API that answers every request with
- * `answer`, and returns a provider that calls it, with the stub's requests.
+ * Starts a stub of the Anthropic API that answers each read of the model
+ * with what `model` returns, and every other request with what `handler`
+ * returns. Returns the stub's base URL, the other requests, and the reads.
  *
  * @param {import("node:test").TestContext} t
- * @param {import("./assistant-helpers.js").StubAnswer} [answer]
+ * @param {(request: StubRequest) => StubAnswer | Promise<StubAnswer>} handler
+ * @param {(request: StubRequest) => StubAnswer | Promise<StubAnswer>} [model]
  */
-async function useStub(t, answer = { body: ANSWER }) {
-  const { baseUrl, requests } = await stubProviderServer(t, () => answer);
+async function stubAnthropic(t, handler, model = () => ({ body: MODEL_INFO })) {
+  /** @type {StubRequest[]} */
+  const requests = [];
+  /** @type {StubRequest[]} */
+  const reads = [];
+  const { baseUrl } = await stubProviderServer(t, (request) => {
+    if (request.method === "GET" && request.url === `/v1/models/${MODEL}`) {
+      reads.push(request);
+      return model(request);
+    }
+    requests.push(request);
+    return handler(request);
+  });
+  return { baseUrl, requests, reads };
+}
+
+/**
+ * Starts a stub of the Anthropic API that answers every request of the
+ * Messages API with `answer`, and returns a provider that calls it, with the
+ * stub's requests and reads of the model.
+ *
+ * @param {import("node:test").TestContext} t
+ * @param {StubAnswer} [answer]
+ * @param {(request: StubRequest) => StubAnswer | Promise<StubAnswer>} [model]
+ */
+async function useStub(t, answer = { body: ANSWER }, model = undefined) {
+  const { baseUrl, requests, reads } = await stubAnthropic(t, () => answer, model);
   const provider = createAnthropicProvider({ apiKey: KEY, model: MODEL, baseUrl });
-  return { provider, requests };
+  return { provider, requests, reads };
 }
 
 describe("server/assistant/providers/anthropic.js", () => {
@@ -71,13 +127,158 @@ describe("server/assistant/providers/anthropic.js", () => {
     assert.equal(requests[0].headers["content-type"], "application/json");
   });
 
+  test("gets the model with the key and the API version", async (t) => {
+    const { provider, reads } = await useStub(t);
+    await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
+    assert.equal(reads.length, 1);
+    assert.equal(reads[0].headers["x-api-key"], KEY);
+    assert.equal(reads[0].headers["anthropic-version"], "2026-10-21");
+  });
+
+  test("reads the model once for every call", async (t) => {
+    const { provider, reads } = await useStub(t);
+    await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
+    await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
+    assert.equal(reads.length, 1);
+  });
+
+  test("reads the model again after a read that failed", async (t) => {
+    const answers = [{ status: 529, body: apiError("overloaded_error", "Overloaded") }];
+    const { provider, reads } = await useStub(
+      t,
+      undefined,
+      () => answers.shift() ?? { body: MODEL_INFO },
+    );
+    await rejectsWithKind(
+      provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS }),
+      "overloaded",
+    );
+    await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
+    assert.equal(reads.length, 2);
+  });
+
+  test("rejects with other when the read of the model takes too long", async (t) => {
+    const { baseUrl } = await stubAnthropic(t, () => ({ body: ANSWER }), never);
+    const provider = createAnthropicProvider({
+      apiKey: KEY,
+      model: MODEL,
+      baseUrl,
+      modelTimeoutMs: 1,
+    });
+    await rejectsWithKind(
+      provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS }),
+      "other",
+    );
+  });
+
+  test("rejects with the abort reason when the signal aborts the read", async (t) => {
+    const controller = new AbortController();
+    const reason = new Error("The turn was canceled.");
+    const { baseUrl } = await stubAnthropic(
+      t,
+      () => ({ body: ANSWER }),
+      () => {
+        controller.abort(reason);
+        return never();
+      },
+    );
+    const provider = createAnthropicProvider({ apiKey: KEY, model: MODEL, baseUrl });
+    const completion = provider.complete({
+      system: SYSTEM,
+      messages: HELLO,
+      tools: TOOLS,
+      signal: controller.signal,
+    });
+    await assert.rejects(completion, (error) => error === reason);
+  });
+
+  test("finishes the read of the model for a call after another one aborts", async (t) => {
+    const controller = new AbortController();
+    const read = Promise.withResolvers();
+    const answer = Promise.withResolvers();
+    const { baseUrl } = await stubAnthropic(
+      t,
+      () => ({ body: ANSWER }),
+      () => {
+        read.resolve(undefined);
+        return answer.promise;
+      },
+    );
+    const provider = createAnthropicProvider({ apiKey: KEY, model: MODEL, baseUrl });
+    const request = { system: SYSTEM, messages: HELLO, tools: TOOLS };
+    const aborted = provider.complete({ ...request, signal: controller.signal });
+    const other = provider.complete(request);
+    await read.promise;
+    controller.abort(new Error("The turn was canceled."));
+    await assert.rejects(aborted);
+    answer.resolve({ body: MODEL_INFO });
+    assert.equal((await other).text, "Let me read the recipes.");
+  });
+
+  test("waits 4000 ms for the model and 270000 ms for an answer", async (t) => {
+    const { provider } = await useStub(t);
+    const timeout = t.mock.method(AbortSignal, "timeout");
+    await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
+    assert.deepEqual(
+      timeout.mock.calls.map((call) => call.arguments[0]),
+      [4000, 270000],
+    );
+  });
+
+  test("sends the output limit of the model as max_tokens", async (t) => {
+    const { provider, requests } = await useStub(t);
+    await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
+    assert.equal(requests[0].body.max_tokens, 128000);
+  });
+
+  test("sends 16000 as max_tokens when the model has no output limit", async (t) => {
+    const { provider, requests } = await useStub(t, undefined, () => ({
+      body: { ...MODEL_INFO, max_tokens: null },
+    }));
+    await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
+    assert.equal(requests[0].body.max_tokens, 16000);
+  });
+
+  test("sends the effort without thinking when the model supports it", async (t) => {
+    const { provider, requests } = await useStub(t);
+    await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
+    assert.deepEqual(requests[0].body.output_config, { effort: EFFORT });
+    assert.equal("thinking" in requests[0].body, false);
+  });
+
+  test("leaves out the effort when the model doesn't support it", async (t) => {
+    const { provider, requests } = await useStub(t, undefined, () => ({
+      body: withEffort({ supported: false }),
+    }));
+    await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
+    assert.equal("output_config" in requests[0].body, false);
+  });
+
+  test("leaves out the effort when the model lacks its level", async (t) => {
+    const effort = { ...MODEL_INFO.capabilities.effort, [EFFORT]: { supported: false } };
+    const { provider, requests } = await useStub(t, undefined, () => ({
+      body: withEffort(effort),
+    }));
+    await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
+    assert.equal("output_config" in requests[0].body, false);
+  });
+
+  test("leaves out the effort when the model has no capabilities", async (t) => {
+    const { provider, requests } = await useStub(t, undefined, () => ({
+      body: { ...MODEL_INFO, capabilities: null },
+    }));
+    await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
+    assert.equal("output_config" in requests[0].body, false);
+  });
+
   test("sends the model, the instructions, and the tools and no sampling", async (t) => {
     const { provider, requests } = await useStub(t);
     await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
     const { messages, ...settings } = requests[0].body;
     assert.deepEqual(settings, {
       model: MODEL,
-      max_tokens: 16000,
+      max_tokens: 128000,
+      output_config: { effort: EFFORT },
       system: SYSTEM,
       tools: [
         {
@@ -310,12 +511,13 @@ describe("server/assistant/providers/anthropic.js", () => {
     assert.equal(error.message, "The model declined to answer.");
   });
 
-  test("rejects with other when the output limit cuts the answer", async (t) => {
+  test("rejects with output_limit and the usage when the output limit cuts", async (t) => {
     const { provider } = await useStub(t, { body: { ...ANSWER, stop_reason: "max_tokens" } });
-    await rejectsWithKind(
+    const error = await rejectsWithKind(
       provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS }),
-      "other",
+      "output_limit",
     );
+    assert.deepEqual(error.usage, { inputTokens: 120, outputTokens: 30 });
   });
 
   test("rejects with the provider's message for another error", async (t) => {
@@ -352,7 +554,7 @@ describe("server/assistant/providers/anthropic.js", () => {
   });
 
   test("rejects with timeout when the answer takes longer than the limit", async (t) => {
-    const { baseUrl } = await stubProviderServer(t, never);
+    const { baseUrl } = await stubAnthropic(t, never);
     const provider = createAnthropicProvider({ apiKey: KEY, model: MODEL, baseUrl, timeoutMs: 1 });
     await rejectsWithKind(
       provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS }),
@@ -363,7 +565,7 @@ describe("server/assistant/providers/anthropic.js", () => {
   test("rejects with the abort reason when the signal aborts", async (t) => {
     const controller = new AbortController();
     const reason = new Error("The turn was canceled.");
-    const { baseUrl } = await stubProviderServer(t, () => {
+    const { baseUrl } = await stubAnthropic(t, () => {
       controller.abort(reason);
       return never();
     });
@@ -401,7 +603,7 @@ describe("server/assistant/providers/anthropic.js", () => {
   test("never puts a key with a control character in an error message", async (t) => {
     // fetch rejects such a header value with an error that quotes it.
     for (const apiKey of ["sk-test\nsecret", "sk-test\u0000secret"]) {
-      const { baseUrl } = await stubProviderServer(t, () => ({ body: ANSWER }));
+      const { baseUrl } = await stubAnthropic(t, () => ({ body: ANSWER }));
       const provider = createAnthropicProvider({ apiKey, model: MODEL, baseUrl });
       const error = await rejectsWithKind(
         provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS }),
@@ -426,7 +628,9 @@ describe("server/assistant/providers/anthropic.js", () => {
   });
 
   test("rejects with timeout when the headers take too long", async () => {
-    const fetch = async () => {
+    /** @param {string | URL | Request} url */
+    const fetch = async (url) => {
+      if (String(url).endsWith(`/v1/models/${MODEL}`)) return Response.json(MODEL_INFO);
       throw new TypeError("fetch failed", {
         cause: Object.assign(new Error("Headers Timeout Error"), {
           code: "UND_ERR_HEADERS_TIMEOUT",
@@ -442,7 +646,7 @@ describe("server/assistant/providers/anthropic.js", () => {
 
   test("keeps the provider's message whole when the key is empty", async (t) => {
     const message = "messages: text content blocks must be non-empty";
-    const { baseUrl } = await stubProviderServer(t, () => ({
+    const { baseUrl } = await stubAnthropic(t, () => ({
       status: 400,
       body: apiError("invalid_request_error", message),
     }));

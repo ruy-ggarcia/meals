@@ -9,8 +9,15 @@
 // - https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons
 // - https://platform.claude.com/docs/en/build-with-claude/pdf-support
 // - https://platform.claude.com/docs/en/api/models/list (checked on 2026-11-16)
+// - https://platform.claude.com/docs/en/api/models/retrieve (checked on
+//   2026-12-19)
 // The common shape keeps no thinking blocks. With adaptive thinking, the API
 // accepts a history without them; only manual thinking requires them.
+//
+// The request leaves out `thinking`, so each model thinks as it does by
+// default, and asks for the most output that the model allows: its thinking
+// and its answer share that limit, and the time limit of a call ends a long
+// answer first.
 
 import { isPlainObject } from "../../shapes.js";
 import { ProviderError } from "./errors.js";
@@ -24,17 +31,35 @@ import { dataOf, getJson, LIST_TIMEOUT_MS, postJson } from "./http.js";
 
 const API_VERSION = "2026-10-21";
 
-// The API requires a limit on the answer. This one leaves room for the
-// model's thinking, which counts toward it.
-const MAX_TOKENS = 16000;
+/**
+ * The effort of every request, for the models that support it. It's the
+ * default of Claude Haiku 5.5, sent so that a change of the default can't
+ * change the assistant.
+ */
+export const EFFORT = "medium";
+
+// The output limit of a model whose details give none.
+const FALLBACK_MAX_TOKENS = 16000;
 
 /**
+ * What a request needs to know about its model.
+ * @typedef {{ maxTokens: number, effort: boolean }} ModelLimits
+ */
+
+/**
+ * The adapter reads its model before its first call, and keeps what it read
+ * for its life. A read that fails is read again by the next call. Every
+ * conversation shares the provider, so the read follows no call's signal:
+ * a call that aborts stops waiting for it, and the others still get it.
+ *
  * @param {object} options
  * @param {string} options.apiKey
  * @param {string} options.model
  * @param {string} [options.baseUrl]
  * @param {typeof globalThis.fetch} [options.fetch]
- * @param {number} [options.timeoutMs]
+ * @param {number} [options.timeoutMs] The limit of each call. It stays under
+ *   the 300 seconds that fetch waits for the headers of an answer.
+ * @param {number} [options.modelTimeoutMs] The limit of the read of the model.
  * @returns {Provider}
  */
 export function createAnthropicProvider({
@@ -42,19 +67,38 @@ export function createAnthropicProvider({
   model,
   baseUrl = "https://api.anthropic.com",
   fetch = globalThis.fetch,
-  timeoutMs = 120000,
+  timeoutMs = 270000,
+  modelTimeoutMs = LIST_TIMEOUT_MS,
 }) {
+  const headers = { "x-api-key": apiKey, "anthropic-version": API_VERSION };
+  /** @type {Promise<ModelLimits> | undefined} */
+  let limits;
+
+  /** @param {AbortSignal | undefined} signal */
+  function limitsOf(signal) {
+    if (limits === undefined) {
+      const read = readLimits({ fetch, baseUrl, headers, model, apiKey, modelTimeoutMs });
+      limits = read;
+      read.catch(() => {
+        if (limits === read) limits = undefined;
+      });
+    }
+    return untilAborted(limits, signal);
+  }
+
   return {
     name: "anthropic",
     model,
     async complete({ system, messages, tools, signal }) {
+      const { maxTokens, effort } = await limitsOf(signal);
       const answer = await postJson({
         fetch,
         url: `${baseUrl}/v1/messages`,
-        headers: { "x-api-key": apiKey, "anthropic-version": API_VERSION },
+        headers,
         body: {
           model,
-          max_tokens: MAX_TOKENS,
+          max_tokens: maxTokens,
+          ...(effort && { output_config: { effort: EFFORT } }),
           system,
           tools: tools.map(({ name, description, parameters }) => ({
             name,
@@ -71,6 +115,63 @@ export function createAnthropicProvider({
       return fromApiAnswer(answer);
     },
   };
+}
+
+/**
+ * Reads the output limit of `model` and whether it supports `EFFORT`. A read
+ * that runs out of time rejects with the kind `other`: a slow read of the
+ * model says nothing about the size of the request.
+ *
+ * @param {object} options
+ * @param {typeof globalThis.fetch} options.fetch
+ * @param {string} options.baseUrl
+ * @param {Record<string, string>} options.headers
+ * @param {string} options.model
+ * @param {string} options.apiKey
+ * @param {number} options.modelTimeoutMs
+ * @returns {Promise<ModelLimits>}
+ */
+async function readLimits({ fetch, baseUrl, headers, model, apiKey, modelTimeoutMs }) {
+  let details;
+  try {
+    details = await getJson({
+      fetch,
+      url: `${baseUrl}/v1/models/${encodeURIComponent(model)}`,
+      headers,
+      timeoutMs: modelTimeoutMs,
+      apiKey,
+    });
+  } catch (error) {
+    if (error instanceof ProviderError && error.kind === "timeout") {
+      throw new ProviderError("other", `The model's details took longer than ${modelTimeoutMs} ms`);
+    }
+    throw error;
+  }
+  const { max_tokens: maxTokens, capabilities } = details ?? {};
+  const effort = capabilities?.effort;
+  return {
+    maxTokens: Number.isInteger(maxTokens) && maxTokens > 0 ? maxTokens : FALLBACK_MAX_TOKENS,
+    effort: effort?.supported === true && effort[EFFORT]?.supported === true,
+  };
+}
+
+/**
+ * Settles as `promise` does, or rejects with the reason of `signal` as soon
+ * as it aborts, without waiting for `promise`.
+ *
+ * @template T
+ * @param {Promise<T>} promise
+ * @param {AbortSignal | undefined} signal
+ * @returns {Promise<T>}
+ */
+function untilAborted(promise, signal) {
+  if (signal === undefined) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 /**
@@ -197,7 +298,9 @@ function fromApiAnswer(answer) {
     throw new ProviderError("other", "The model declined to answer.");
   }
   if (answer.stop_reason === "max_tokens") {
-    throw new ProviderError("other", "The answer reached the output limit");
+    throw new ProviderError("output_limit", "The answer reached the output limit", {
+      usage: usageOf(answer),
+    });
   }
   if (answer.stop_reason === "model_context_window_exceeded") {
     throw new ProviderError("too_long", "The answer filled the context window");
@@ -214,12 +317,13 @@ function fromApiAnswer(answer) {
       name: block.name,
       input: isPlainObject(block.input) ? block.input : null,
     }));
+  return { text, toolCalls, usage: usageOf(answer) };
+}
+
+/** The tokens of `answer`. */
+function usageOf(answer) {
   return {
-    text,
-    toolCalls,
-    usage: {
-      inputTokens: answer.usage?.input_tokens ?? 0,
-      outputTokens: answer.usage?.output_tokens ?? 0,
-    },
+    inputTokens: answer.usage?.input_tokens ?? 0,
+    outputTokens: answer.usage?.output_tokens ?? 0,
   };
 }
