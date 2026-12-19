@@ -1125,6 +1125,18 @@ describe("assistant window", () => {
     );
   });
 
+  test("keeps Apply and Discard enabled after a request that's too big", async (t) => {
+    const message = { ...QUESTION, failed: true };
+    await openConversation(
+      t,
+      conversation({ status: "failed", error: "limit", messages: [message], pending: PENDING }),
+    );
+    assistantButton().click();
+
+    assert.equal(control("Apply").disabled, false);
+    assert.equal(control("Discard").disabled, false);
+  });
+
   test("disables Send after a conversation that's too long", async (t) => {
     const message = { ...QUESTION, failed: true };
     await openConversation(
