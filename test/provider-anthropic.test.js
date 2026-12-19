@@ -231,12 +231,16 @@ describe("server/assistant/providers/anthropic.js", () => {
     assert.equal(requests[0].body.max_tokens, 128000);
   });
 
-  test("sends 16000 as max_tokens when the model has no output limit", async (t) => {
+  test("rejects with other when the model has no output limit", async (t) => {
     const { provider, requests } = await useStub(t, undefined, () => ({
       body: { ...MODEL_INFO, max_tokens: null },
     }));
-    await provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS });
-    assert.equal(requests[0].body.max_tokens, 16000);
+    const error = await rejectsWithKind(
+      provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS }),
+      "other",
+    );
+    assert.equal(error.message, "The model claude-test has no output limit, so it can't be used.");
+    assert.equal(requests.length, 0);
   });
 
   test("sends the effort without thinking when the model supports it", async (t) => {
@@ -659,9 +663,9 @@ describe("server/assistant/providers/anthropic.js", () => {
   });
 });
 
-/** A model of the Models API, released at `createdAt`. */
+/** A model of the Models API, released at `createdAt`, with an output limit. */
 function modelInfo(id, displayName, createdAt) {
-  return { type: "model", id, display_name: displayName, created_at: createdAt };
+  return { type: "model", id, display_name: displayName, created_at: createdAt, max_tokens: 64000 };
 }
 
 /** A page of the Models API with `models`. */
@@ -713,6 +717,18 @@ describe("listAnthropicModels", () => {
       { id: "claude-sonnet-test", name: "Claude Sonnet Test" },
       { id: "claude-haiku-test", name: "Claude Haiku Test" },
     ]);
+  });
+
+  test("leaves out a model without an output limit", async (t) => {
+    const unlimited = { ...HAIKU, max_tokens: null };
+    const { baseUrl } = await useModelsStub(t, { body: modelPage([OPUS, unlimited]) });
+
+    const models = await listAnthropicModels({ apiKey: KEY, baseUrl });
+
+    assert.deepEqual(
+      models.map((model) => model.id),
+      [OPUS.id],
+    );
   });
 
   test("follows the next pages while the list has more", async (t) => {

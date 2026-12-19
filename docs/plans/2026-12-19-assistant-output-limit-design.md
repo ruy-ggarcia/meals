@@ -87,7 +87,10 @@ family how to make it smaller.
   `network` or `other`, never `timeout`, because a slow read of the model
   says nothing about the size of the request.
 - `max_tokens` is the model's `max_tokens`, which is 128,000 for Claude
-  Haiku 5.5. With the time limits below, the time limit of a call ends a long
+  Haiku 5.5. The Messages API requires `max_tokens`, so a model whose details
+  give no output limit can't be used: the model list of Settings leaves it
+  out, and a call with it, such as one that the environment variables set
+  up, fails with the kind `other`. With the time limits below, the time limit of a call ends a long
   answer before the output limit does.
 - The request sends `output_config: { effort: EFFORT }` only when the model's
   `capabilities` say that it supports that level of effort. It leaves

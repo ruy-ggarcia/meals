@@ -38,9 +38,6 @@ const API_VERSION = "2026-10-21";
  */
 export const EFFORT = "medium";
 
-// The output limit of a model whose details give none.
-const FALLBACK_MAX_TOKENS = 16000;
-
 /**
  * What a request needs to know about its model.
  * @typedef {{ maxTokens: number, effort: boolean }} ModelLimits
@@ -118,9 +115,19 @@ export function createAnthropicProvider({
 }
 
 /**
+ * Whether the details of a model give its output limit. The Messages API
+ * requires `max_tokens`, so a model without one can't be used.
+ * @param {any} details
+ */
+function hasOutputLimit(details) {
+  return Number.isInteger(details?.max_tokens) && details.max_tokens > 0;
+}
+
+/**
  * Reads the output limit of `model` and whether it supports `EFFORT`. A read
  * that runs out of time rejects with the kind `other`: a slow read of the
- * model says nothing about the size of the request.
+ * model says nothing about the size of the request. A model without an
+ * output limit rejects with the kind `other` too.
  *
  * @param {object} options
  * @param {typeof globalThis.fetch} options.fetch
@@ -147,10 +154,15 @@ async function readLimits({ fetch, baseUrl, headers, model, apiKey, modelTimeout
     }
     throw error;
   }
-  const { max_tokens: maxTokens, capabilities } = details ?? {};
-  const effort = capabilities?.effort;
+  if (!hasOutputLimit(details)) {
+    throw new ProviderError(
+      "other",
+      `The model ${model} has no output limit, so it can't be used.`,
+    );
+  }
+  const effort = details.capabilities?.effort;
   return {
-    maxTokens: Number.isInteger(maxTokens) && maxTokens > 0 ? maxTokens : FALLBACK_MAX_TOKENS,
+    maxTokens: details.max_tokens,
     effort: effort?.supported === true && effort[EFFORT]?.supported === true,
   };
 }
@@ -177,7 +189,8 @@ function untilAborted(promise, signal) {
 /**
  * Lists the models that `apiKey` can use, newest first, each with its
  * display name. The API lists the active and the deprecated models, in pages
- * of up to 1,000.
+ * of up to 1,000. A model without an output limit is left out, because the
+ * assistant can't call it.
  *
  * @param {object} options
  * @param {string} options.apiKey
@@ -216,6 +229,7 @@ export async function listAnthropicModels({
   // The API lists the newest first already; the sort makes it certain.
   const releasedAt = (item) => Date.parse(item.created_at) || 0;
   return items
+    .filter(hasOutputLimit)
     .sort((a, b) => releasedAt(b) - releasedAt(a))
     .map((item) => ({
       id: item.id,
