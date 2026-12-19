@@ -432,8 +432,12 @@ window.
 
 While the assistant answers, the window shows "Thinking…", and you can type
 but not send. If the answer fails, click **Retry** to ask again. When the
-conversation is too long for the assistant, the window offers **New
-conversation** instead of **Retry**.
+request is too big for one answer, or the conversation is too long for the
+assistant, the window offers **New conversation** instead of **Retry**, and
+you can type but not send until you start one. **New conversation** keeps
+what you typed and the files that you attached, so you can break the request
+into simpler ones or ask in several steps. **Apply** and **Discard** still
+work on the pending changes.
 
 The changes that the assistant proposes are pending changes. A card above the
 message field summarizes them: how many slots of each week change, and each
