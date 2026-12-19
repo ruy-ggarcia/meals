@@ -1078,18 +1078,91 @@ describe("assistant window", () => {
     assert.notEqual(log().lastElementChild.querySelector(".warning-icon"), null);
   });
 
-  test("says that the assistant took too long, with Retry", async (t) => {
+  test("says that the request is too big, with New conversation only", async (t) => {
     const message = { ...QUESTION, failed: true };
     await openConversation(
       t,
       conversation({ status: "failed", error: "limit", messages: [message] }),
     );
 
+    const row = log().lastElementChild;
     assert.equal(
-      log().lastElementChild.querySelector("p").textContent,
-      "The assistant took too long.",
+      row.querySelector("p").textContent,
+      "This request is too big for one answer. Start a new conversation, and break the request into simpler ones or ask in several steps.",
     );
-    assert.ok(control("Retry"));
+    assert.deepEqual(
+      [...row.querySelectorAll("button")].map((button) => button.textContent),
+      ["New conversation"],
+    );
+  });
+
+  test("disables Send after a request that's too big", async (t) => {
+    const message = { ...QUESTION, failed: true };
+    await openConversation(
+      t,
+      conversation({ status: "failed", error: "limit", messages: [message] }),
+    );
+    assistantButton().click();
+
+    assert.equal(control("Send").disabled, true);
+  });
+
+  test("sends nothing with Enter after a request that's too big", async (t) => {
+    const message = { ...QUESTION, failed: true };
+    await openConversation(
+      t,
+      conversation({ status: "failed", error: "limit", messages: [message] }),
+    );
+    assistantButton().click();
+    typeInto(window, messageField(), "Plan only next Monday.");
+
+    pressKey(window, messageField(), "Enter");
+    await tick();
+
+    assert.deepEqual(
+      server.requests.filter((request) => request.method === "POST"),
+      [],
+    );
+  });
+
+  test("disables Send after a conversation that's too long", async (t) => {
+    const message = { ...QUESTION, failed: true };
+    await openConversation(
+      t,
+      conversation({ status: "failed", error: "too_long", messages: [message] }),
+    );
+    assistantButton().click();
+
+    assert.equal(control("Send").disabled, true);
+  });
+
+  test("keeps the message field and Attach files after a request too big", async (t) => {
+    const message = { ...QUESTION, failed: true };
+    await openConversation(
+      t,
+      conversation({ status: "failed", error: "limit", messages: [message] }),
+    );
+    assistantButton().click();
+
+    assert.equal(messageField().disabled, false);
+    assert.equal(control("Attach files").disabled, false);
+  });
+
+  test("keeps the text and the files for New conversation after one too big", async (t) => {
+    const message = { ...QUESTION, failed: true };
+    await openConversation(
+      t,
+      conversation({ status: "failed", error: "limit", messages: [message] }),
+    );
+    assistantButton().click();
+    typeInto(window, messageField(), "Plan only next Monday.");
+    pick([pdf("school-menu.pdf", 64).file]);
+
+    log().querySelector("button").click();
+    await answer("DELETE", CONVERSATION_URL, 204);
+
+    assert.equal(messageField().value, "Plan only next Monday.");
+    assert.equal(assistantWindow().querySelectorAll(".attachment-chip").length, 1);
   });
 
   test("offers New conversation without Retry when it's too long", async (t) => {

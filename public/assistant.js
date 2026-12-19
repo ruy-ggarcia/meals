@@ -55,9 +55,14 @@ const ROOM = { grid: 780, padding: 12 + 16, margin: 16, narrowest: 360, widest: 
 // Discard asks first when it would lose more pending changes than this.
 const DISCARD_WITHOUT_ASKING = 3;
 
-// What the row of a failed answer says, and the button that it offers.
+// What the row of a failed answer says, and the button that it offers. After
+// a failure that offers New conversation, the conversation takes no more
+// messages: the model would read the failed one with them.
 const FAILURES = {
-  limit: { text: "The assistant took too long.", action: "retry" },
+  limit: {
+    text: "This request is too big for one answer. Start a new conversation, and break the request into simpler ones or ask in several steps.",
+    action: "new",
+  },
   provider: { text: "The assistant couldn't answer.", action: "retry" },
   too_long: { text: "This conversation is too long. Start a new conversation.", action: "new" },
 };
@@ -786,11 +791,12 @@ export async function setUpAssistant() {
 
   function renderControls() {
     const working = view.status === "working";
+    const ended = isEnded();
     // A browser moves the focus off a disabled control to <body> at a time
     // of its own, which can come after Send turned on and off again, so the
     // focus leaves Send first, as when the window opens.
-    if ((working || busy) && document.activeElement === parts.sendButton) focusWindow();
-    parts.sendButton.disabled = working || busy;
+    if ((working || busy || ended) && document.activeElement === parts.sendButton) focusWindow();
+    parts.sendButton.disabled = working || busy || ended;
     parts.applyButton.disabled = working || busy || settling;
     parts.discardButton.disabled = working || busy || settling;
     parts.newButton.disabled = busy;
@@ -973,9 +979,17 @@ export async function setUpAssistant() {
     });
   }
 
+  // Whether the last turn failed in a way that ends the conversation. The
+  // message field and Attach files stay usable, so the family can write the
+  // smaller request, which New conversation keeps.
+  function isEnded() {
+    return view.status === "failed" && FAILURES[view.error]?.action === "new";
+  }
+
   async function send() {
     const text = field.value.trim();
-    if (busy || view.status === "working" || (text === "" && attached.length === 0)) return;
+    if (busy || view.status === "working" || isEnded()) return;
+    if (text === "" && attached.length === 0) return;
     const typed = field.value;
     showProblem("");
     setBusy(true);
