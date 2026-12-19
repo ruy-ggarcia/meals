@@ -14,13 +14,17 @@ const NEXT_WEEK = "2026-11-23";
 // date is the same in every time zone.
 const NOON = new Date(2026, 10, 16, 12).getTime();
 
-const TURN_MS = 180_000;
+const TURN_MS = 300_000;
 const IDLE_MS = 86_400_000;
 const MB = 1024 * 1024;
 
 const BUSY = { name: "ConflictError", message: "The assistant is still answering." };
 const APPLYING = { name: "ConflictError", message: "The pending changes are being applied." };
 const OFF = { name: "ConflictError", message: "The assistant isn't set up." };
+const CLOSED = {
+  name: "ConflictError",
+  message: "This conversation takes no more messages. Start a new conversation.",
+};
 const STALE = {
   name: "ConflictError",
   message: "The pending changes changed. Review them again.",
@@ -496,6 +500,36 @@ describe("server/assistant/conversations.js", () => {
     ];
   }
 
+  /**
+   * The steps of a turn that proposes the ingredient Leek, and of a second
+   * turn that reaches the output limit.
+   */
+  const TOO_BIG_SECOND_TURN = [
+    { toolCalls: [call("c1", "propose_ingredient", { name: "Leek", unit: "g" })] },
+    { text: "Leek is pending." },
+    new ProviderError("output_limit", "Output limit"),
+  ];
+
+  test("applies the pending changes after a turn that failed with limit", async (t) => {
+    const { conversations } = setup(t, TOO_BIG_SECOND_TURN);
+    const id = await converse(conversations, { text: "Add leeks." });
+    conversations.send(id, { text: "Plan the next two weeks." });
+    await settle(conversations, id);
+
+    assert.deepEqual(await applyShown(conversations, id), { applied: true });
+  });
+
+  test("discards the pending changes after a turn that failed with limit", async (t) => {
+    const { conversations } = setup(t, TOO_BIG_SECOND_TURN);
+    const id = await converse(conversations, { text: "Add leeks." });
+    conversations.send(id, { text: "Plan the next two weeks." });
+    await settle(conversations, id);
+
+    conversations.discard(id);
+
+    assert.deepEqual((await conversations.view(id)).pending, []);
+  });
+
   test("restores the pending changes when a turn fails after staging some", async (t) => {
     const { conversations } = setup(t, failingSecondTurn());
     const id = await converse(conversations, { text: "Add leeks." });
@@ -588,7 +622,7 @@ describe("server/assistant/conversations.js", () => {
     ]);
   });
 
-  test("fails the turn with limit when the clock passes 3 minutes", async (t) => {
+  test("fails the turn with limit when the clock passes 5 minutes", async (t) => {
     const hold = heldStep();
     const { conversations, clock } = setup(t, [hold.step]);
     const { id } = conversations.create();
@@ -596,7 +630,7 @@ describe("server/assistant/conversations.js", () => {
     await hold.called();
 
     clock.advance(TURN_MS - 1);
-    assert.equal((await conversations.view(id)).status, "working");
+    assert.equal(hold.aborted, false);
     clock.advance(1);
     await settle(conversations, id);
 
@@ -614,6 +648,46 @@ describe("server/assistant/conversations.js", () => {
 
     const view = await conversations.view(id);
     assert.deepEqual([view.status, view.error], ["failed", "limit"]);
+  });
+
+  test("fails the turn with limit when the answer reaches the output limit", async (t) => {
+    const { conversations } = setup(t, [new ProviderError("output_limit", "Output limit")]);
+
+    const id = await converse(conversations, { text: "Plan the next two weeks." });
+
+    const view = await conversations.view(id);
+    assert.deepEqual([view.status, view.error], ["failed", "limit"]);
+  });
+
+  test("fails the turn with limit when a call runs out of time", async (t) => {
+    const { conversations } = setup(t, [new ProviderError("timeout", "No answer")]);
+
+    const id = await converse(conversations, { text: "Plan the next two weeks." });
+
+    const view = await conversations.view(id);
+    assert.deepEqual([view.status, view.error], ["failed", "limit"]);
+  });
+
+  test("rejects a message after a turn that failed with limit", async (t) => {
+    const { conversations } = setup(t, [new ProviderError("output_limit", "Output limit")]);
+    const id = await converse(conversations, { text: "Plan the next two weeks." });
+
+    assert.throws(() => conversations.send(id, { text: "Only Monday." }), CLOSED);
+    assert.equal((await conversations.view(id)).messages.length, 1);
+  });
+
+  test("rejects a message after a turn that failed with too_long", async (t) => {
+    const { conversations } = setup(t, [new ProviderError("too_long", "Prompt is too long")]);
+    const id = await converse(conversations, { text: "Plan the next two weeks." });
+
+    assert.throws(() => conversations.send(id, { text: "Only Monday." }), CLOSED);
+  });
+
+  test("rejects a retry after a turn that failed with limit", async (t) => {
+    const { conversations } = setup(t, [new ProviderError("output_limit", "Output limit")]);
+    const id = await converse(conversations, { text: "Plan the next two weeks." });
+
+    assert.throws(() => conversations.retry(id), CLOSED);
   });
 
   test("fails the turn with provider when the model gives an empty answer", async (t) => {
@@ -1344,6 +1418,69 @@ describe("server/assistant/conversations.js", () => {
         outcome: line?.outcome,
       },
       { rounds: 2, inputTokens: 100, outputTokens: 10, outcome: "provider" },
+    );
+  });
+
+  test("logs the kind and the message of a turn that failed with limit", async (t) => {
+    const { conversations, entries } = setup(t, [
+      new ProviderError("output_limit", "The answer reached the output limit"),
+    ]);
+
+    await converse(conversations, { text: "Plan the next two weeks." });
+
+    assert.deepEqual(
+      entries.map(({ level, msg, kind, error, outcome }) => ({ level, msg, kind, error, outcome })),
+      [
+        {
+          level: "error",
+          msg: "assistant turn failed",
+          kind: "output_limit",
+          error: "The answer reached the output limit",
+          outcome: undefined,
+        },
+        {
+          level: "info",
+          msg: "assistant turn",
+          kind: undefined,
+          error: undefined,
+          outcome: "limit",
+        },
+      ],
+    );
+  });
+
+  test("logs the message of a turn that ran out of time", async (t) => {
+    const hold = heldStep();
+    const { conversations, clock, entries } = setup(t, [hold.step]);
+    const { id } = conversations.create();
+    conversations.send(id, { text: "Plan the next two weeks." });
+    await hold.called();
+
+    clock.advance(TURN_MS);
+    await settle(conversations, id);
+
+    const failure = entries.find((entry) => entry.msg === "assistant turn failed");
+    assert.deepEqual(failure, {
+      level: "error",
+      msg: "assistant turn failed",
+      error: "The turn ran for 300000 ms.",
+    });
+  });
+
+  test("logs the tokens of a call that reaches the output limit", async (t) => {
+    const { conversations, entries } = setup(t, [
+      { toolCalls: [call("c1", "list_recipes")], usage: { inputTokens: 100, outputTokens: 10 } },
+      new ProviderError("output_limit", "Output limit", {
+        usage: { inputTokens: 50, outputTokens: 16000 },
+      }),
+    ]);
+
+    await converse(conversations, { text: "Plan the next two weeks." });
+
+    const line = entries.find((entry) => entry.msg === "assistant turn");
+    assert.deepEqual(
+      { rounds: line?.rounds, inputTokens: line?.inputTokens, outputTokens: line?.outputTokens },
+      { rounds: 2, inputTokens: 150, outputTokens: 16010 },
     );
   });
 

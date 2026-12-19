@@ -1184,10 +1184,13 @@ The server keeps each conversation in memory. A conversation has the shape
 
 - `status` is `idle`, `working` while the assistant answers, or `failed`
   when the last message failed.
-- `error` is only present when `status` is `failed`: `limit` when the turn
-  ran for 30 tool rounds or 3 minutes, `too_long` when the conversation is
-  too long for the model, or `provider` for any other failure, such as a
-  rejected API key or no network.
+- `error` is only present when `status` is `failed`: `limit` when the
+  request is too big for one turn, because the turn ran for 30 tool rounds
+  or 5 minutes, an answer reached the output limit of the model, or a call
+  to the provider ran out of time; `too_long` when the conversation is too
+  long for the model; or `provider` for any other failure, such as a
+  rejected API key or no network. After `limit` or `too_long`, the
+  conversation takes no more messages.
 - `messages` is a list of the messages and the events of the conversation,
   in order. A message is `{ "role", "text" }`, where `role` is `user` or
   `assistant`. A user message can also have `"attachments"`, the names of its
@@ -1223,7 +1226,7 @@ accepts up to 100 KB.
 | `202`  | The assistant answers the message in the background. The body is `{}`. Get the conversation until its `status` isn't `working`. |
 | `400`  | The message breaks one of the following rules. |
 | `404`  | No conversation has that ID. |
-| `409`  | The assistant isn't set up, the assistant is still answering, or the pending changes are being applied. |
+| `409`  | The assistant isn't set up, the assistant is still answering, the pending changes are being applied, or the last turn failed with `limit` or `too_long`. |
 
 - The message has text or at least one attachment.
 - Its text has at most 20,000 characters, without the spaces around it.
@@ -1244,7 +1247,7 @@ accepts up to 100 KB.
 |--------|---------|
 | `202`  | The assistant answers the failed message again in the background. The body is `{}`. |
 | `404`  | No conversation has that ID. |
-| `409`  | The last message didn't fail, the assistant isn't set up, the assistant is still answering, or the pending changes are being applied. |
+| `409`  | The last message didn't fail, the last turn failed with `limit` or `too_long`, the assistant isn't set up, the assistant is still answering, or the pending changes are being applied. |
 
 ### Apply the pending changes
 

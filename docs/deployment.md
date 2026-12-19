@@ -589,7 +589,8 @@ code, such as `EACCES`, and a failure to start as `server failed to start`.
 It logs a problem with the assistant variables, such as a missing one, as
 `assistant not configured` with the problem, and a message that the
 assistant couldn't answer as `assistant turn failed` with the cause, such as
-a rejected API key. It logs a settings file that it can't read at start as
+a rejected API key, an answer that reached the output limit, or a turn that
+ran for its time limit. It logs a settings file that it can't read at start as
 `assistant settings unreadable`, and starts with the assistant off. A tool
 of the assistant that fails on the server, for example because it can't read
 a data file, logs `assistant tool failed` with the tool and the error. When

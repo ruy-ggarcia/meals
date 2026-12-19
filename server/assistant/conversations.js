@@ -102,6 +102,7 @@ const SIGNATURES = [
 ];
 
 const OFF = "The assistant isn't set up.";
+const CLOSED = "This conversation takes no more messages. Start a new conversation.";
 const STALE = "The pending changes changed. Review them again.";
 
 const APPLIED = "(Meals: the user applied the pending changes.)";
@@ -377,7 +378,7 @@ export function createConversations({
   clock = realClock,
   maxConversations = 20,
   idleMs = 86_400_000,
-  turnMs = 180_000,
+  turnMs = 300_000,
 }) {
   /** @type {Map<string, Conversation>} */
   const conversations = new Map();
@@ -395,6 +396,19 @@ export function createConversations({
   function checkFree(conversation) {
     if (conversation.turn) throw new ConflictError("The assistant is still answering.");
     if (conversation.applying) throw new ConflictError("The pending changes are being applied.");
+  }
+
+  /**
+   * Throws when the last turn failed because its request or the conversation
+   * is too big. The model would read the failed message with any next one,
+   * so no message or retry in this conversation can succeed.
+   * @param {Conversation} conversation
+   */
+  function checkOpen(conversation) {
+    const failed = lastUserEntry(conversation)?.failed;
+    if (failed && (conversation.error === "limit" || conversation.error === "too_long")) {
+      throw new ConflictError(CLOSED);
+    }
   }
 
   /** Records activity now, so the conversation lasts `idleMs` from now. */
@@ -434,15 +448,26 @@ export function createConversations({
     const started = clock.now();
     let rounds = 0;
     const usage = { inputTokens: 0, outputTokens: 0 };
+    /** @param {{ inputTokens: number, outputTokens: number }} tokens */
+    const add = (tokens) => {
+      usage.inputTokens += tokens.inputTokens;
+      usage.outputTokens += tokens.outputTokens;
+    };
     // Counts every call, so a turn that fails logs what it cost too.
     /** @type {Provider} */
     const counting = {
       ...provider,
       async complete(request) {
         rounds += 1;
-        const result = await provider.complete(request);
-        usage.inputTokens += result.usage.inputTokens;
-        usage.outputTokens += result.usage.outputTokens;
+        let result;
+        try {
+          result = await provider.complete(request);
+        } catch (error) {
+          // An answer that the adapter rejected still cost its tokens.
+          if (error instanceof ProviderError && error.usage) add(error.usage);
+          throw error;
+        }
+        add(result.usage);
         return result;
       },
     };
@@ -473,14 +498,7 @@ export function createConversations({
     } catch (caught) {
       const error = signal.aborted ? signal.reason : caught;
       outcome = outcomeOf(error);
-      if (outcome === "provider") {
-        logger.error(
-          "assistant turn failed",
-          error instanceof ProviderError
-            ? { kind: error.kind, error: error.message }
-            : { error: error?.stack ?? String(error) },
-        );
-      }
+      if (outcome !== "canceled") logger.error("assistant turn failed", failureOf(error, outcome));
       const entry = lastUserEntry(conversation);
       if (entry) entry.failed = true;
       conversation.error = outcome === "canceled" ? undefined : outcome;
@@ -496,12 +514,31 @@ export function createConversations({
     });
   }
 
-  /** @returns {"canceled" | "limit" | "provider" | "too_long"} */
+  /**
+   * Why a turn failed. A request that's too big shows as `limit`: an answer
+   * that reached the output limit, a call that ran out of time, or a turn
+   * that ran for its time limit or its rounds.
+   * @returns {"canceled" | "limit" | "provider" | "too_long"}
+   */
   function outcomeOf(error) {
     if (error instanceof TurnCanceled) return "canceled";
     if (error instanceof TurnTimedOut || error instanceof TurnLimitError) return "limit";
-    if (error instanceof ProviderError && error.kind === "too_long") return "too_long";
+    if (error instanceof ProviderError) {
+      if (error.kind === "too_long") return "too_long";
+      if (error.kind === "output_limit" || error.kind === "timeout") return "limit";
+    }
     return "provider";
+  }
+
+  /**
+   * What the log says of a failed turn: the kind and the message of a
+   * provider's failure, the message of a limit of the turn, and the stack of
+   * anything else.
+   */
+  function failureOf(error, outcome) {
+    if (error instanceof ProviderError) return { kind: error.kind, error: error.message };
+    if (outcome === "limit") return { error: error.message };
+    return { error: error?.stack ?? String(error) };
   }
 
   /** The provider that is set up now. Throws while there is none. */
@@ -603,13 +640,15 @@ export function createConversations({
     /**
      * Adds a user message and starts a turn that answers it, and returns
      * without waiting for the turn. A message after a failed one clears its
-     * failed mark: the model reads both as one.
+     * failed mark: the model reads both as one. After a turn that failed
+     * with `limit` or `too_long`, it throws a ConflictError instead.
      * @param {string} id
      * @param {{ text?: string, attachments?: { name: string, data: string }[], week?: string, today?: string }} message
      */
     send(id, message) {
       const conversation = get(id);
       checkFree(conversation);
+      checkOpen(conversation);
       const provider = currentProvider();
       const used = conversation.entries.reduce(
         (sum, entry) =>
@@ -626,10 +665,14 @@ export function createConversations({
       startTurn(conversation, provider);
     },
 
-    /** Runs the turn of the failed last message again. */
+    /**
+     * Runs the turn of the failed last message again, unless it failed with
+     * `limit` or `too_long`.
+     */
     retry(id) {
       const conversation = get(id);
       checkFree(conversation);
+      checkOpen(conversation);
       const last = lastUserEntry(conversation);
       if (!last?.failed) throw new ConflictError("There's nothing to retry.");
       const provider = currentProvider();

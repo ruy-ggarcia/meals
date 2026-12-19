@@ -449,6 +449,20 @@ describe("POST /api/assistant/conversations/:id/messages", () => {
     assert.deepEqual(res.body, { error: "The assistant isn't set up." });
   });
 
+  test("answers 409 to a message after a turn that failed with limit", async (t) => {
+    const context = setup(t, [new ProviderError("output_limit", "Output limit")]);
+    const id = await converse(context, { text: "Plan the next two weeks." });
+
+    const res = await request(context.app)
+      .post(`/api/assistant/conversations/${id}/messages`)
+      .send({ text: "Only Monday." });
+
+    assertJsonError(res, 409, "message after a turn that failed with limit");
+    assert.deepEqual(res.body, {
+      error: "This conversation takes no more messages. Start a new conversation.",
+    });
+  });
+
   test("answers 409 to a message during a turn", async (t) => {
     const held = heldStep();
     const { app } = setup(t, [held.step]);
