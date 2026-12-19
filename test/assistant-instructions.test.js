@@ -72,6 +72,10 @@ describe("instructions", () => {
     ],
     ["answers in the language of the message", /in the language of the user's message/],
     ["names new entries in the language of the recipe book", /language that the recipe book uses/],
+    [
+      "asks for the menus of one week per propose_menus call",
+      /Propose the menus with propose_menus, one call per week/,
+    ],
   ];
   for (const [name, phrase] of rules) {
     test(name, () => {

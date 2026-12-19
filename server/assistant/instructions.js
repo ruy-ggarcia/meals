@@ -43,7 +43,7 @@ const PLANNING = `# Guide: Planning a week
 2. Prefer active recipes that exist over new ones. Propose a new recipe only when the user asks for one, or when no recipe fits the request and the family preferences.
 3. Follow the family preferences and the attachments. For example, don't repeat at home what the children eat at school that day.
 4. Lower the servings of a menu item, or leave the slot empty, when someone eats away from home.
-5. Propose the menus with propose_menus, all the slots of a request in one call when you can. A slot that you don't name keeps its menu, and an empty list of menu items empties the slot.`;
+5. Propose the menus with propose_menus, one call per week, with all the slots of that week. A slot that you don't name keeps its menu, and an empty list of menu items empties the slot.`;
 
 const RECIPE = `# Guide: Creating a recipe
 
