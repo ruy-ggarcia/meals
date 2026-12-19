@@ -425,6 +425,21 @@ describe("server/assistant/providers/anthropic.js", () => {
     assert.equal(error.message, "Network error: ECONNREFUSED");
   });
 
+  test("rejects with timeout when the headers take too long", async () => {
+    const fetch = async () => {
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("Headers Timeout Error"), {
+          code: "UND_ERR_HEADERS_TIMEOUT",
+        }),
+      });
+    };
+    const provider = createAnthropicProvider({ apiKey: KEY, model: MODEL, fetch });
+    await rejectsWithKind(
+      provider.complete({ system: SYSTEM, messages: HELLO, tools: TOOLS }),
+      "timeout",
+    );
+  });
+
   test("keeps the provider's message whole when the key is empty", async (t) => {
     const message = "messages: text content blocks must be non-empty";
     const { baseUrl } = await stubProviderServer(t, () => ({

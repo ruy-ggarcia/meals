@@ -67,22 +67,24 @@ export function postJson({ fetch, url, headers, body, signal, timeoutMs, apiKey,
 }
 
 /**
- * Gets `url` and returns the parsed JSON answer. Rejects with a
- * `ProviderError` as `postJson` does, and never with the kind `too_long`.
+ * Gets `url` and returns the parsed JSON answer. Rejects as `postJson`
+ * does, and never with the kind `too_long`.
  *
  * @param {object} options
  * @param {typeof globalThis.fetch} options.fetch
  * @param {string} options.url
  * @param {Record<string, string>} options.headers
+ * @param {AbortSignal} [options.signal]
  * @param {number} options.timeoutMs
  * @param {string} options.apiKey
  * @returns {Promise<any>}
  */
-export function getJson({ fetch, url, headers, timeoutMs, apiKey }) {
+export function getJson({ fetch, url, headers, signal, timeoutMs, apiKey }) {
   return requestJson({
     fetch,
     url,
     init: { method: "GET", headers },
+    signal,
     timeoutMs,
     apiKey,
     isTooLong: () => false,
@@ -120,6 +122,11 @@ async function requestJson({ fetch, url, init, signal, timeoutMs, apiKey, isTooL
     // Only the code of the system error, such as ECONNREFUSED: the message of
     // an error of fetch can quote a header, and so the key.
     const code = errorCode(error);
+    // fetch gives up on an answer whose headers take more than 300 seconds,
+    // and an answer without streaming sends its headers when it's complete.
+    if (code === "UND_ERR_HEADERS_TIMEOUT") {
+      throw new ProviderError("timeout", "No answer headers within 300000 ms");
+    }
     throw new ProviderError("network", code ? `Network error: ${code}` : "Network error");
   }
   const answer = parseJson(text);
